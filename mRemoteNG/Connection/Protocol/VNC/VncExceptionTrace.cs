@@ -27,6 +27,73 @@ namespace mRemoteNG.Connection.Protocol.VNC
 
         [ThreadStatic] private static bool _inHandler;
 
+        // Heartbeat logging has its own budget so a burst of repaints cannot starve
+        // the exception lines.
+        private const int MaxHeartbeatsPerMinute = 120;
+        private static DateTime _hbWindowStart = DateTime.UtcNow;
+        private static int _hbWindowCount;
+        private static DateTime _lastHeartbeatLogged = DateTime.MinValue;
+        private static DateTime _lastVncException = DateTime.MinValue;
+
+        /// <summary>
+        /// Log a watchdog heartbeat (Invalidated) with its rectangle and caller frames.
+        /// Logged when the previous logged heartbeat is over 2 s old, or within 60 s of a
+        /// VncSharp exception, which is the window where a fake frame would matter.
+        /// </summary>
+        public static void Heartbeat(System.Drawing.Rectangle rect)
+        {
+            if (_inHandler) return;
+            _inHandler = true;
+            try
+            {
+                DateTime now = DateTime.UtcNow;
+                bool nearException = now - _lastVncException < TimeSpan.FromSeconds(60);
+                if (!nearException && now - _lastHeartbeatLogged < TimeSpan.FromSeconds(2)) return;
+                lock (Gate)
+                {
+                    if (now - _hbWindowStart >= TimeSpan.FromMinutes(1)) { _hbWindowStart = now; _hbWindowCount = 0; }
+                    if (++_hbWindowCount > MaxHeartbeatsPerMinute) return;
+                }
+                _lastHeartbeatLogged = now;
+                Write($"{Stamp()} T{Environment.CurrentManagedThreadId} HEARTBEAT rect={rect.X},{rect.Y},{rect.Width}x{rect.Height} via {Callers()}");
+            }
+            catch
+            {
+            }
+            finally
+            {
+                _inHandler = false;
+            }
+        }
+
+        /// <summary>Log a watchdog tick when no frame has arrived for a while.</summary>
+        public static void Tick(TimeSpan frameAge, string action)
+        {
+            try
+            {
+                Write($"{Stamp()} TICK frame age {frameAge.TotalSeconds:0.0}s -> {action}");
+            }
+            catch
+            {
+            }
+        }
+
+        private static string Callers()
+        {
+            var sb = new StringBuilder();
+            int n = 0;
+            foreach (StackFrame frame in new StackTrace(2, false).GetFrames())
+            {
+                System.Reflection.MethodBase m = frame.GetMethod();
+                Type t = m?.DeclaringType;
+                if (t == null) continue;
+                if (n > 0) sb.Append(" < ");
+                sb.Append(t.Name).Append('.').Append(m.Name);
+                if (++n >= 8) break;
+            }
+            return sb.ToString();
+        }
+
         public static void Install()
         {
             if (Interlocked.Exchange(ref _installed, 1) == 1) return;
@@ -42,6 +109,7 @@ namespace mRemoteNG.Connection.Protocol.VNC
             {
                 string frames = VncSharpFrames(e.Exception);
                 if (frames == null) return;
+                _lastVncException = DateTime.UtcNow;
 
                 Exception ex = e.Exception;
                 var line = new StringBuilder();

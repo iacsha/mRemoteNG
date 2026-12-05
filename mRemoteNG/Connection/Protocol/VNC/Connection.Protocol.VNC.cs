@@ -38,6 +38,7 @@ namespace mRemoteNG.Connection.Protocol.VNC
         private bool _reconnecting;
         private bool _closingByUser;
         private bool _reconnectAfterLossPending;
+        private TimeSpan _diagLastFrame; // DIAGNOSTIC, CI test branch only
 
         #endregion
 
@@ -275,7 +276,11 @@ namespace mRemoteNG.Connection.Protocol.VNC
                 return;
             }
 
-            switch (_watchdog.Check())
+            VncStallAction action = _watchdog.Check();
+            TimeSpan diagAge = _clock.Elapsed - _diagLastFrame; // DIAGNOSTIC, CI test branch only
+            if (_watchdog.IsArmed && diagAge >= TimeSpan.FromSeconds(10))
+                VncExceptionTrace.Tick(diagAge, action.ToString());
+            switch (action)
             {
                 case VncStallAction.Reconnect:
                     Reconnect($"VNC session to {_info.Hostname} stopped updating for {_watchdog.StallTimeout.TotalSeconds:0} seconds; reconnecting.");
@@ -414,12 +419,15 @@ namespace mRemoteNG.Connection.Protocol.VNC
             Event_Connected(this);
             _vnc.AutoScroll = _info.VNCSmartSizeMode == SmartSizeMode.SmartSNo;
             _watchdog.Start();
+            _diagLastFrame = _clock.Elapsed; // DIAGNOSTIC, CI test branch only
             _stallTimer.Start();
         }
 
         private void VNCEvent_FrameDrawn(object sender, System.Windows.Forms.InvalidateEventArgs e)
         {
             _watchdog.FrameReceived();
+            _diagLastFrame = _clock.Elapsed; // DIAGNOSTIC, CI test branch only
+            VncExceptionTrace.Heartbeat(e.InvalidRect); // DIAGNOSTIC, CI test branch only
         }
 
         private void VNCEvent_Disconnected(object sender, EventArgs e)
