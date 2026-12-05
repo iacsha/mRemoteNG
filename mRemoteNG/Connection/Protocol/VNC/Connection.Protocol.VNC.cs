@@ -39,6 +39,16 @@ namespace mRemoteNG.Connection.Protocol.VNC
         private bool _closingByUser;
         private bool _reconnectAfterLossPending;
         private TimeSpan _diagLastFrame; // DIAGNOSTIC, CI test branch only
+        private int _desyncPending;
+
+        // VncSharp exposes neither its client nor its worker thread. Reading the worker's id
+        // lets a desync report be matched to the session that raised it when several VNC tabs
+        // are open. If VncSharp's private layout ever changes, the id reads as 0, the fast path
+        // stays off, and the stall timeout still recovers the session.
+        private static readonly FieldInfo VncClientField =
+            typeof(VncSharpCore.RemoteDesktop).GetField("vnc", BindingFlags.NonPublic | BindingFlags.Instance);
+        private static readonly FieldInfo WorkerThreadField =
+            VncClientField?.FieldType.GetField("worker", BindingFlags.NonPublic | BindingFlags.Instance);
 
         #endregion
 
@@ -52,6 +62,8 @@ namespace mRemoteNG.Connection.Protocol.VNC
                                              VncStallWatchdog.DefaultMaxReconnects);
             _stallTimer = new System.Windows.Forms.Timer { Interval = (int)StallCheckInterval.TotalMilliseconds };
             _stallTimer.Tick += StallTimer_Tick;
+            VncDesyncMonitor.Install();
+            VncDesyncMonitor.Desynced += VncDesyncMonitor_Desynced;
         }
 
         public override bool Initialize()
@@ -163,6 +175,7 @@ namespace mRemoteNG.Connection.Protocol.VNC
 
         public override void Close()
         {
+            VncDesyncMonitor.Desynced -= VncDesyncMonitor_Desynced;
             _closingByUser = true;
             StopStallWatch();
             base.Close();
@@ -421,6 +434,56 @@ namespace mRemoteNG.Connection.Protocol.VNC
             _watchdog.Start();
             _diagLastFrame = _clock.Elapsed; // DIAGNOSTIC, CI test branch only
             _stallTimer.Start();
+        }
+
+        // Runs on the VncSharp worker thread that hit the error.
+        private void VncDesyncMonitor_Desynced(int threadId)
+        {
+            if (_closingByUser || _vnc == null) return;
+            int worker = WorkerThreadId();
+            VncExceptionTrace.Note($"desync report from thread {threadId}, this session's worker {worker}"); // DIAGNOSTIC, CI test branch only
+            if (worker == 0 || worker != threadId) return;
+            // One corrupt rectangle throws a burst of exceptions; handle the first only.
+            if (Interlocked.Exchange(ref _desyncPending, 1) == 1) return;
+            try
+            {
+                _vnc.BeginInvoke(new Action(HandleDesync));
+            }
+            catch (InvalidOperationException)
+            {
+                // No window handle (the control is being torn down).
+                _desyncPending = 0;
+            }
+        }
+
+        private void HandleDesync()
+        {
+            _desyncPending = 0;
+            if (_closingByUser || _reconnecting) return;
+            switch (_watchdog.StreamDesynced())
+            {
+                case VncStallAction.Reconnect:
+                    Reconnect($"VNC session to {_info.Hostname} lost sync with the server; reconnecting.");
+                    break;
+                case VncStallAction.GiveUp:
+                    _stallTimer.Stop();
+                    Runtime.MessageCollector.AddMessage(Messages.MessageClass.ErrorMsg,
+                                                        $"VNC session to {_info.Hostname} kept losing sync and did not recover after {_watchdog.MaxReconnects} reconnects.");
+                    break;
+            }
+        }
+
+        private int WorkerThreadId()
+        {
+            try
+            {
+                object client = VncClientField?.GetValue(_vnc);
+                return client == null ? 0 : (WorkerThreadField?.GetValue(client) as Thread)?.ManagedThreadId ?? 0;
+            }
+            catch
+            {
+                return 0;
+            }
         }
 
         private void VNCEvent_FrameDrawn(object sender, System.Windows.Forms.InvalidateEventArgs e)

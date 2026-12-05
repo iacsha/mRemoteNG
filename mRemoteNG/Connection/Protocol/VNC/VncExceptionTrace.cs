@@ -81,6 +81,11 @@ namespace mRemoteNG.Connection.Protocol.VNC
             }
         }
 
+        public static void Note(string text)
+        {
+            try { Write($"{Stamp()} T{Environment.CurrentManagedThreadId} NOTE {text}"); } catch { }
+        }
+
         /// <summary>Log a watchdog tick when no frame has arrived for a while.</summary>
         public static void Tick(TimeSpan frameAge, string action)
         {
