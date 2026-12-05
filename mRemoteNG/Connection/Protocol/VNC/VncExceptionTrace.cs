@@ -32,6 +32,7 @@ namespace mRemoteNG.Connection.Protocol.VNC
         private const int MaxHeartbeatsPerMinute = 120;
         private static DateTime _hbWindowStart = DateTime.UtcNow;
         private static int _hbWindowCount;
+        private static int _localWindowCount;
         private static DateTime _lastHeartbeatLogged = DateTime.MinValue;
         private static DateTime _lastVncException = DateTime.MinValue;
 
@@ -47,15 +48,29 @@ namespace mRemoteNG.Connection.Protocol.VNC
             try
             {
                 DateTime now = DateTime.UtcNow;
+                string callers = Callers();
+                // A heartbeat that did not come from a VncSharp frame is the suspect: always
+                // log it, on its own budget.
+                bool local = !callers.Contains("RemoteDesktop.VncUpdate");
                 bool nearException = now - _lastVncException < TimeSpan.FromSeconds(60);
-                if (!nearException && now - _lastHeartbeatLogged < TimeSpan.FromSeconds(2)) return;
                 lock (Gate)
                 {
-                    if (now - _hbWindowStart >= TimeSpan.FromMinutes(1)) { _hbWindowStart = now; _hbWindowCount = 0; }
-                    if (++_hbWindowCount > MaxHeartbeatsPerMinute) return;
+                    if (now - _hbWindowStart >= TimeSpan.FromMinutes(1))
+                    {
+                        _hbWindowStart = now; _hbWindowCount = 0; _localWindowCount = 0;
+                    }
+                    if (local)
+                    {
+                        if (++_localWindowCount > MaxHeartbeatsPerMinute) return;
+                    }
+                    else
+                    {
+                        if (!nearException && now - _lastHeartbeatLogged < TimeSpan.FromSeconds(2)) return;
+                        if (++_hbWindowCount > MaxHeartbeatsPerMinute) return;
+                    }
                 }
                 _lastHeartbeatLogged = now;
-                Write($"{Stamp()} T{Environment.CurrentManagedThreadId} HEARTBEAT rect={rect.X},{rect.Y},{rect.Width}x{rect.Height} via {Callers()}");
+                Write($"{Stamp()} T{Environment.CurrentManagedThreadId} HEARTBEAT{(local ? " LOCAL" : "")} rect={rect.X},{rect.Y},{rect.Width}x{rect.Height} via {callers}");
             }
             catch
             {
@@ -89,7 +104,7 @@ namespace mRemoteNG.Connection.Protocol.VNC
                 if (t == null) continue;
                 if (n > 0) sb.Append(" < ");
                 sb.Append(t.Name).Append('.').Append(m.Name);
-                if (++n >= 8) break;
+                if (++n >= 10) break;
             }
             return sb.ToString();
         }
@@ -109,7 +124,10 @@ namespace mRemoteNG.Connection.Protocol.VNC
             {
                 string frames = VncSharpFrames(e.Exception);
                 if (frames == null) return;
-                _lastVncException = DateTime.UtcNow;
+                // Only the update loop opens the heartbeat window. The connect-time
+                // ArgumentNullException in RemoteDesktop.SetState would otherwise spend
+                // the whole heartbeat budget on the first screen paint.
+                if (frames.Contains("GetRfbUpdates")) _lastVncException = DateTime.UtcNow;
 
                 Exception ex = e.Exception;
                 var line = new StringBuilder();
