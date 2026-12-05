@@ -45,6 +45,7 @@ namespace mRemoteNG.Connection.Protocol.VNC
 
         public ProtocolVNC()
         {
+            VncExceptionTrace.Install(); // DIAGNOSTIC, CI test branch only
             Control = new VncSharpCore.RemoteDesktop();
             _watchdog = new VncStallWatchdog(() => _clock.Elapsed, VncStallWatchdog.DefaultStallTimeout,
                                              VncStallWatchdog.DefaultMaxReconnects);
